@@ -6,10 +6,12 @@ import logging
 import signal
 from typing import Any
 
-from telethon import TelegramClient, events
+from telethon import TelegramClient, events, functions, types
+from telethon.errors import RPCError
 
 from burst_guard.cleanup import CleanupService
 from burst_guard.config import Settings
+from burst_guard.dice import DICE_EMOJI
 from burst_guard.handlers import TelegramUpdateHandler
 from burst_guard.health import HealthServer, HealthState
 from burst_guard.interaction import InfoReplyService
@@ -30,8 +32,9 @@ class TelegramDeleteAdapter:
 
 
 class TelegramMessageAdapter:
-    def __init__(self, client: TelegramClient) -> None:
+    def __init__(self, client: TelegramClient, logger: logging.Logger | None = None) -> None:
         self._client = client
+        self._logger = logger
 
     async def send_message(
         self,
@@ -42,13 +45,96 @@ class TelegramMessageAdapter:
     ) -> object:
         return await self._client.send_message(entity, message, parse_mode=parse_mode)
 
-    async def send_reply(self, entity: int, message: str, reply_to_message_id: int) -> object:
+    async def send_reply(
+        self,
+        entity: int,
+        message: str,
+        reply_to_message_id: int | None,
+        *,
+        parse_mode: str | None = None,
+    ) -> object:
         return await self._client.send_message(
             entity,
             message,
-            parse_mode=None,
+            parse_mode=parse_mode,
             reply_to=reply_to_message_id,
         )
+
+    async def send_dice(self, entity: int, reply_to_message_id: int) -> object:
+        return await self._client.send_file(
+            entity, types.InputMediaDice(emoticon=DICE_EMOJI), reply_to=reply_to_message_id
+        )
+
+    async def resolve_message_sender(
+        self, chat_id: int, message_id: int
+    ) -> tuple[int, str | None, str] | None:
+        """Return (sender_id, username, source) using message lookup, falling back to Admin Log."""
+        try:
+            message = await self._client.get_messages(chat_id, ids=message_id)
+        except RPCError as exc:
+            if self._logger is not None:
+                log_event(
+                    self._logger,
+                    logging.WARNING,
+                    "replied_message_lookup_failed",
+                    chat_id=chat_id,
+                    reply_to_message_id=message_id,
+                    error_type=type(exc).__name__,
+                )
+            message = None
+        if message is not None:
+            sender_id = getattr(message, "sender_id", None)
+            if not isinstance(sender_id, int) or sender_id <= 0:
+                from_id = getattr(message, "from_id", None)
+                sender_id = getattr(from_id, "user_id", None)
+            if isinstance(sender_id, int) and sender_id > 0:
+                sender = getattr(message, "sender", None)
+                if sender is None:
+                    get_sender = getattr(message, "get_sender", None)
+                    if callable(get_sender):
+                        with contextlib.suppress(RPCError):
+                            sender = await get_sender()
+                username = getattr(sender, "username", None)
+                return (sender_id, str(username) if username else None, "message")
+        try:
+            channel = await self._client.get_input_entity(chat_id)
+            res = await self._client(
+                functions.channels.GetAdminLogRequest(
+                    channel=channel,
+                    q="",
+                    max_id=0,
+                    min_id=0,
+                    limit=50,
+                    events_filter=types.ChannelAdminLogEventsFilter(delete=True),
+                )
+            )
+        except (RPCError, ValueError) as exc:
+            if self._logger is not None:
+                log_event(
+                    self._logger,
+                    logging.WARNING,
+                    "admin_log_lookup_failed",
+                    chat_id=chat_id,
+                    reply_to_message_id=message_id,
+                    error_type=type(exc).__name__,
+                )
+            return None
+        users = {
+            user.id: getattr(user, "username", None)
+            for user in getattr(res, "users", ())
+            if isinstance(getattr(user, "id", None), int)
+        }
+        for admin_event in getattr(res, "events", ()):
+            action = getattr(admin_event, "action", None)
+            deleted_message = getattr(action, "message", None)
+            if getattr(deleted_message, "id", None) != message_id:
+                continue
+            from_id = getattr(deleted_message, "from_id", None)
+            sender_id = getattr(from_id, "user_id", None)
+            if isinstance(sender_id, int) and sender_id > 0:
+                username = users.get(sender_id)
+                return (sender_id, str(username) if username else None, "admin_log")
+        return None
 
 
 async def _state_janitor(state: BurstStateService, interval: float, logger: logging.Logger) -> None:
@@ -80,7 +166,7 @@ async def run_service(settings: Settings) -> None:
         metrics=metrics,
         logger=logger,
     )
-    message_adapter = TelegramMessageAdapter(client)
+    message_adapter = TelegramMessageAdapter(client, logger)
     notifier = SanctionNotifier(message_adapter, metrics, logger)
     health_state = HealthState(config_valid=True)
     health = HealthServer(
@@ -98,6 +184,7 @@ async def run_service(settings: Settings) -> None:
             loop.add_signal_handler(sig, request_stop)
             installed_signals.append(sig)
 
+    handler: TelegramUpdateHandler | None = None
     janitor: asyncio.Task[None] | None = None
     listener: asyncio.Future[Any] | None = None
     stop_waiter: asyncio.Task[bool] | None = None
@@ -125,6 +212,8 @@ async def run_service(settings: Settings) -> None:
                 notifier=notifier,
                 info_reply=info_reply,
                 reply_sender=message_adapter.send_reply,
+                dice_client=message_adapter,
+                message_sender_resolver=message_adapter.resolve_message_sender,
             )
             client.add_event_handler(handler, events.NewMessage(chats=list(settings.chat_ids)))
             health_state.listener_running = True
@@ -144,6 +233,7 @@ async def run_service(settings: Settings) -> None:
                 "service_ready",
                 enabled=settings.enabled,
                 dry_run=settings.dry_run,
+                dice_enabled=settings.dice_enabled,
                 chat_count=len(settings.chat_ids),
             )
             done, _ = await asyncio.wait(
@@ -154,6 +244,8 @@ async def run_service(settings: Settings) -> None:
             await listener
     finally:
         health_state.listener_running = False
+        if handler is not None:
+            await handler.close()
         if stop_waiter is not None:
             stop_waiter.cancel()
         if janitor is not None:

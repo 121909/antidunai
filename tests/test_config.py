@@ -27,6 +27,8 @@ def test_csv_values_are_normalized(settings_factory: Callable[..., Settings]) ->
     assert settings.threshold == 3
     assert settings.enabled is True
     assert settings.dry_run is True
+    assert settings.dice_enabled is False
+    assert settings.dice_timeout_seconds == 30
     assert settings.info_reply_enabled is True
     assert settings.info_reply_cooldown_seconds == 60
 
@@ -50,6 +52,8 @@ def test_target_matching_prefers_stable_user_id(
         ("group_size", 0),
         ("delete_batch_size", 0),
         ("delete_batch_size", 101),
+        ("dice_timeout_seconds", 0),
+        ("dice_timeout_seconds", 86401),
         ("info_reply_cooldown_seconds", 9),
         ("info_reply_cooldown_seconds", 86401),
         ("chat_ids", ""),
@@ -65,6 +69,18 @@ def test_invalid_configuration_fails_clearly(
 ) -> None:
     with pytest.raises(ValidationError):
         settings_factory(**{field: value})
+
+
+def test_dice_mode_uses_existing_targets_and_domains(
+    settings_factory: Callable[..., Settings], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("BURST_GUARD_DICE_ENABLED", "true")
+    monkeypatch.setenv("BURST_GUARD_DICE_TIMEOUT_SECONDS", "45")
+    settings = settings_factory()
+
+    assert settings.dice_enabled and settings.dice_timeout_seconds == 45
+    assert settings.target_key(101, None) == "id:101"
+    assert settings.video_domains == {"youtube.com", "bilibili.com"}
 
 
 def test_automation_account_cannot_be_target(

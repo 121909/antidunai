@@ -107,12 +107,17 @@ async def test_flood_wait_stops_at_retry_limit() -> None:
 
 
 @pytest.mark.asyncio
-async def test_invalid_message_ids_are_reported_separately() -> None:
-    client = FakeClient([MessageIdInvalidError(None)])
+async def test_invalid_message_id_does_not_block_other_messages_in_batch() -> None:
+    client = FakeClient([MessageIdInvalidError(None), MessageIdInvalidError(None), None])
+    metrics = Metrics()
 
-    report = await service(client).execute(request(1, 2))
+    report = await service(client, metrics=metrics).execute(request(1, 2, 3))
 
-    assert report.deleted == 0 and report.failed == 2
+    assert client.calls == [(-1001, (1, 2, 3)), (-1001, (1,)), (-1001, (2, 3))]
+    assert report.planned == 3 and report.deleted == 2 and report.failed == 1
+    assert metrics.get("deletions_planned") == 3
+    assert metrics.get("deletions_succeeded") == 2
+    assert metrics.get("deletions_failed") == 1
 
 
 @pytest.mark.asyncio

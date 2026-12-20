@@ -22,10 +22,22 @@ class DiscardedUrl:
 
 
 @dataclass(slots=True)
+class _DiceSource:
+    topic_id: int | None
+    url_keys: frozenset[str]
+    decided_at: float | None = None
+    discarded: bool = False
+    matched: bool = False
+    # Each output shares its set of possible source IDs across the matching challenges.
+    outputs: dict[int, set[int]] = field(default_factory=dict)
+
+
+@dataclass(slots=True)
 class ChatState:
     lock: asyncio.Lock = field(default_factory=asyncio.Lock)
     target_windows: dict[str, TargetWindow] = field(default_factory=dict)
     recently_seen_message_ids: dict[int, float] = field(default_factory=dict)
+    dice_sources: dict[int, _DiceSource] = field(default_factory=dict)
     pending_parser_messages: dict[str, dict[int, float]] = field(default_factory=dict)
     pending_parser_messages_by_source: dict[int, dict[int, float]] = field(default_factory=dict)
     unmatched_link_sources: dict[int, float] = field(default_factory=dict)
@@ -61,7 +73,9 @@ class BurstStateService:
         self._chats: dict[int, ChatState] = {}
 
     def chat_state(self, chat_id: int) -> ChatState:
-        return self._chats.setdefault(chat_id, ChatState(last_touched=self._clock()))
+        if chat_id not in self._chats:
+            self._chats[chat_id] = ChatState(last_touched=self._clock())
+        return self._chats[chat_id]
 
     async def process(
         self,
@@ -120,6 +134,51 @@ class BurstStateService:
                 run_id=window.run_id,
             )
 
+    async def has_dice_source(self, chat_id: int, message_id: int) -> bool:
+        state = self.chat_state(chat_id)
+        async with state.lock:
+            return message_id in state.dice_sources
+
+    async def register_dice_source(
+        self,
+        chat_id: int,
+        message_id: int,
+        topic_id: int | None,
+        url_keys: frozenset[str],
+        *,
+        protected: bool = False,
+        initial_output_id: int | None = None,
+    ) -> None:
+        state = self.chat_state(chat_id)
+        async with state.lock:
+            # Other senders' links occupy their place in the parser queue but can never lose.
+            source = _DiceSource(
+                topic_id, url_keys, decided_at=self._clock() if protected else None
+            )
+            if initial_output_id is not None:
+                source.matched = True
+                source.outputs[initial_output_id] = {message_id}
+            state.dice_sources[message_id] = source
+
+    async def resolve_dice_source(
+        self, chat_id: int, message_id: int, *, discard: bool
+    ) -> tuple[int, ...]:
+        state = self.chat_state(chat_id)
+        async with state.lock:
+            source = state.dice_sources[message_id]
+            # Publish the decision before cleanup I/O so concurrent outputs see it immediately.
+            source.decided_at = self._clock()
+            source.discarded = discard
+            outputs = []
+            if discard:
+                for output_id, sources in source.outputs.items():
+                    # A win leaves its ID in the set, protecting ambiguous outputs permanently.
+                    sources.remove(message_id)
+                    if not sources:
+                        outputs.append(output_id)
+            source.outputs.clear()
+            return tuple(sorted(outputs))
+
     async def process_parser_output(
         self,
         *,
@@ -128,6 +187,7 @@ class BurstStateService:
         url_keys: frozenset[str],
         reply_to_message_id: int | None = None,
         use_next_link_source: bool = False,
+        topic_id: int | None = None,
     ) -> StateResult:
         state = self.chat_state(chat_id)
         async with state.lock:
@@ -136,6 +196,17 @@ class BurstStateService:
             self._purge_expired(state, now)
             if self._mark_seen(state, message_id, now):
                 return StateResult(duplicate=True)
+
+            if state.dice_sources:
+                return self._dice_parser_output(
+                    state,
+                    chat_id,
+                    topic_id,
+                    message_id,
+                    url_keys,
+                    reply_to_message_id,
+                    use_next_link_source,
+                )
 
             active_source_ids = self._active_candidate_message_ids(state)
             source_message_id = self._take_parser_source(
@@ -183,6 +254,63 @@ class BurstStateService:
             for url_key in url_keys & active_keys:
                 state.pending_parser_messages.setdefault(url_key, {})[message_id] = now
             return StateResult()
+
+    @staticmethod
+    def _dice_parser_output(
+        state: ChatState,
+        chat_id: int,
+        topic_id: int | None,
+        message_id: int,
+        url_keys: frozenset[str],
+        reply_to_message_id: int | None,
+        use_next_link_source: bool,
+    ) -> StateResult:
+        matches: list[tuple[int, _DiceSource]] = []
+        # A forum's topic root is routing metadata, not a reply to a specific link.
+        if reply_to_message_id is not None and reply_to_message_id != topic_id:
+            replied = state.dice_sources.get(reply_to_message_id)
+            if replied is None or replied.topic_id != topic_id:
+                return StateResult()
+            matches.append((reply_to_message_id, replied))
+        else:
+            next_link = None
+            for candidate_id, candidate in state.dice_sources.items():
+                if candidate.topic_id != topic_id or candidate_id >= message_id:
+                    continue
+                if not candidate.url_keys.isdisjoint(url_keys):
+                    matches.append((candidate_id, candidate))
+                if (
+                    use_next_link_source
+                    and not candidate.matched
+                    and candidate.url_keys
+                    and (next_link is None or candidate_id < next_link[0])
+                ):
+                    next_link = (candidate_id, candidate)
+            if not matches:
+                if next_link is None:
+                    return StateResult()
+                matches.append(next_link)
+
+        source_id, source = next((item for item in matches if not item[1].matched), matches[0])
+        source.matched = True
+        # Remember the expanded URL too, including for repeated and late outputs.
+        if len(matches) == 1 and not url_keys.issubset(source.url_keys):
+            source.url_keys |= url_keys
+        if any(item.decided_at is not None and not item.discarded for _, item in matches):
+            return StateResult()
+        pending = {key for key, item in matches if item.decided_at is None}
+        if pending:
+            for key in pending:
+                state.dice_sources[key].outputs[message_id] = pending
+            return StateResult()
+
+        run_id = f"dice-{chat_id}-{source_id}"
+        return StateResult(
+            cleanup=CleanupRequest(
+                chat_id, (message_id,), "parser_output_for_discarded_source", run_id
+            ),
+            run_id=run_id,
+        )
 
     @staticmethod
     def _take_parser_source(
@@ -370,7 +498,7 @@ class BurstStateService:
 
     @staticmethod
     def _mark_seen(state: ChatState, message_id: int, now: float) -> bool:
-        if message_id in state.recently_seen_message_ids:
+        if message_id in state.recently_seen_message_ids or message_id in state.dice_sources:
             return True
         state.recently_seen_message_ids[message_id] = now
         return False
@@ -384,6 +512,13 @@ class BurstStateService:
         ]
         for message_id in expired:
             del state.recently_seen_message_ids[message_id]
+        expired_sources = [
+            source_id
+            for source_id, source in state.dice_sources.items()
+            if source.decided_at is not None and source.decided_at <= cutoff
+        ]
+        for source_id in expired_sources:
+            del state.dice_sources[source_id]
         for url_key, discarded in list(state.discarded_url_keys.items()):
             if discarded.discarded_at <= cutoff:
                 del state.discarded_url_keys[url_key]
@@ -424,6 +559,7 @@ class BurstStateService:
                     idle
                     and not state.target_windows
                     and not state.recently_seen_message_ids
+                    and not state.dice_sources
                     and not state.pending_parser_messages
                     and not state.pending_parser_messages_by_source
                     and not state.unmatched_link_sources

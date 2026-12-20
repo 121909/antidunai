@@ -60,6 +60,13 @@ class Settings(BaseSettings):
 
     enabled: bool = Field(default=False, validation_alias="BURST_GUARD_ENABLED")
     dry_run: bool = Field(default=True, validation_alias="BURST_GUARD_DRY_RUN")
+    dice_enabled: bool = Field(default=False, validation_alias="BURST_GUARD_DICE_ENABLED")
+    dice_timeout_seconds: int = Field(
+        default=30, validation_alias="BURST_GUARD_DICE_TIMEOUT_SECONDS", ge=1, le=86400
+    )
+    dice_strict_targets: CsvSet = Field(
+        default=frozenset(), validation_alias="BURST_GUARD_DICE_STRICT_TARGETS"
+    )
     info_reply_enabled: bool = Field(
         default=True, validation_alias="BURST_GUARD_INFO_REPLY_ENABLED"
     )
@@ -121,6 +128,20 @@ class Settings(BaseSettings):
             raise ValueError("parser sender IDs must be positive")
         return result
 
+    @field_validator("dice_strict_targets", mode="before")
+    @classmethod
+    def parse_dice_strict_targets(cls, value: Any) -> frozenset[str]:
+        result: set[str] = set()
+        for item in _csv(value):
+            if item.lstrip("+").isdigit():
+                user_id = int(item)
+                if user_id <= 0:
+                    raise ValueError("dice strict target user IDs must be positive")
+                result.add(str(user_id))
+            else:
+                result.add(f"@{normalize_username(item)}")
+        return frozenset(result)
+
     @field_validator("targets", mode="before")
     @classmethod
     def parse_targets(cls, value: Any) -> frozenset[str]:
@@ -161,6 +182,8 @@ class Settings(BaseSettings):
     def validate_cross_field_rules(self) -> Settings:
         if self.telegram_expected_user_id in self.target_user_ids:
             raise ValueError("the automation account must not be a target user")
+        if self.telegram_expected_user_id in self.dice_strict_target_user_ids:
+            raise ValueError("the automation account must not be a dice strict target user")
         if self.group_size < self.threshold:
             raise ValueError(
                 "BURST_GUARD_WINDOW_SIZE must be greater than or equal to BURST_GUARD_THRESHOLD"
@@ -174,6 +197,23 @@ class Settings(BaseSettings):
     @property
     def target_usernames(self) -> frozenset[str]:
         return frozenset(item[1:] for item in self.targets if item.startswith("@"))
+
+    @property
+    def dice_strict_target_user_ids(self) -> frozenset[int]:
+        return frozenset(int(item) for item in self.dice_strict_targets if not item.startswith("@"))
+
+    @property
+    def dice_strict_target_usernames(self) -> frozenset[str]:
+        return frozenset(item[1:] for item in self.dice_strict_targets if item.startswith("@"))
+
+    def is_dice_strict_target(self, user_id: int | None, username: str | None) -> bool:
+        if user_id is not None and user_id in self.dice_strict_target_user_ids:
+            return True
+        if username:
+            normalized = username.removeprefix("@").lower()
+            if normalized in self.dice_strict_target_usernames:
+                return True
+        return False
 
     def target_key(self, user_id: int | None, username: str | None) -> str | None:
         if user_id is not None and user_id in self.target_user_ids:

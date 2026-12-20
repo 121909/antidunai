@@ -7,7 +7,7 @@ import logging
 
 from telethon import TelegramClient, events
 
-from burst_guard.app import TelegramDeleteAdapter
+from burst_guard.app import TelegramDeleteAdapter, TelegramMessageAdapter
 from burst_guard.cleanup import CleanupService
 from burst_guard.config import Settings
 from burst_guard.handlers import TelegramUpdateHandler
@@ -55,7 +55,9 @@ async def verify(args: argparse.Namespace, settings: Settings) -> int:
         metrics=metrics,
         logger=logger,
     )
-    handler = TelegramUpdateHandler(settings, state, cleanup, metrics, logger)
+    handler = TelegramUpdateHandler(
+        settings, state, cleanup, metrics, logger, dice_client=TelegramMessageAdapter(client)
+    )
 
     with SessionLock(settings.telegram_session_path):
         try:
@@ -63,6 +65,7 @@ async def verify(args: argparse.Namespace, settings: Settings) -> int:
             client.add_event_handler(handler, events.NewMessage(chats=list(settings.chat_ids)))
             await asyncio.sleep(args.duration)
         finally:
+            await handler.close()
             if client.is_connected():
                 await client.disconnect()
 

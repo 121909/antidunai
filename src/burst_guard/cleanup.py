@@ -10,6 +10,7 @@ from telethon.errors import (
     FloodWaitError,
     MessageDeleteForbiddenError,
     MessageIdInvalidError,
+    MsgIdInvalidError,
     RPCError,
 )
 
@@ -97,7 +98,18 @@ class CleanupService:
                 )
                 await self._sleep(wait_seconds)
                 continue
-            except MessageIdInvalidError as exc:
+            except (MessageIdInvalidError, MsgIdInvalidError) as exc:
+                if len(batch) > 1:
+                    # A missing source must not strand the parser videos in the same batch.
+                    middle = len(batch) // 2
+                    left = await self._delete_batch(request, batch[:middle])
+                    right = await self._delete_batch(request, batch[middle:])
+                    return CleanupReport(
+                        planned=len(batch),
+                        deleted=left.deleted + right.deleted,
+                        failed=left.failed + right.failed,
+                        retries=retries + left.retries + right.retries,
+                    )
                 return self._record_failure(
                     request,
                     batch,
